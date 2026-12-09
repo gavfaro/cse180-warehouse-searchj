@@ -1,0 +1,19 @@
+# Extra software needed to run this workspace (CSE 180 final project)
+# ROS 2 Jazzy + the MRTP workspace (gazeboenvs, navigation) are assumed.
+
+# --- pip packages (detector) ---
+# Install with: pip install --user --break-system-packages -r requirements.txt
+# CPU-only machine: install torch/torchvision from https://download.pytorch.org/whl/cpu first.
+torch==2.15.0
+torchvision==0.29.2
+ultralytics==8.4.231
+numpy<2                         # ROS Jazzy's Python packages need numpy 1.x (we have 1.26.4)
+opencv-python-headless<4.11
+
+# --- apt packages ---
+# ros-jazzy-vision-msgs
+# ros-jazzy-teleop-twist-keyboard   (only for manual testing)
+
+# --- model file ---
+# yolov8n.pt (YOLOv8 nano, COCO). Put it in the workspace folder; ultralytics also
+# downloads it automatically on first run if there is internet.

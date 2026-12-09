@@ -1,17 +1,11 @@
 
 #include "search/person_tracker.hpp"
+#include "search/projector.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
-#include <limits>
 
-#include <geometry_msgs/msg/point_stamped.hpp>
-#include <tf2/exceptions.h>
-#include <tf2/time.h>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
-#include <tf2_ros/buffer_interface.h>
 
 using std::placeholders::_1;
 
@@ -19,189 +13,86 @@ PersonTracker::PersonTracker(const rclcpp::NodeOptions &options)
     : Node("person_tracker", options)
 {
 
-  depth_topic_ = declare_parameter<std::string>("depth_topic", "/rgbd_camera/depth_image");
-  info_topic_ = declare_parameter<std::string>("camera_info_topic", "/rgbd_camera/camera_info");
   detections_topic_ = declare_parameter<std::string>("detections_topic", "/detections");
   map_frame_ = declare_parameter<std::string>("map_frame", "map");
 
-  camera_frame_override_ = declare_parameter<std::string>("camera_frame", "");
-
   merge_dist_ = declare_parameter<double>("merge_distance", 0.6); // M in the assignment
-  min_detections_ = declare_parameter<int>("min_detections", 3);  // >=2 required by spec
-  box_fraction_ = declare_parameter<double>("box_fraction", 0.5); // central 50% of the box
-  min_range_ = declare_parameter<double>("min_range", 0.3);       // camera near clip
-  max_range_ = declare_parameter<double>("max_range", 8.0);       // set to your measured range
-  body_offset_ = declare_parameter<double>("body_offset", 0.12);  // surface -> body center (m)
+  // Two finished tracks closer than this are the same person (one person seen from two
+  // sides can give two tracks ~0.6 m apart). People in the warehouse are metres apart.
+  track_merge_dist_ = declare_parameter<double>("track_merge_distance", 1.0);
+  min_detections_ = declare_parameter<int>("min_detections", 5);  // >=2 required by spec; 3 let a chair through
   min_height_ = declare_parameter<double>("min_height", 0.1);     // sanity check on z in map
   max_height_ = declare_parameter<double>("max_height", 2.2);
-  min_score_ = declare_parameter<double>("min_score", 0.0);            // extra filter (detector already filters)
-  max_stamp_diff_ = declare_parameter<double>("max_stamp_diff", 0.15); // s, detection vs depth image
+  min_score_ = declare_parameter<double>("min_score", 0.0); // extra filter (detector already filters)
 
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_); // own spin thread
+  // Geometry (Person 2, projector.cpp): depth matching, median depth, pinhole, TF to map
+  ProjectorConfig cfg;
+  cfg.depth_topic = declare_parameter<std::string>("depth_topic", cfg.depth_topic);
+  cfg.info_topic = declare_parameter<std::string>("camera_info_topic", cfg.info_topic);
+  cfg.map_frame = map_frame_;
+  cfg.box_fraction = declare_parameter<double>("box_fraction", cfg.box_fraction);
+  cfg.min_depth = declare_parameter<double>("min_range", cfg.min_depth);
+  cfg.max_depth = declare_parameter<double>("max_range", 8.0); // set to your measured range
+  cfg.body_offset = declare_parameter<double>("body_offset", cfg.body_offset);
+  cfg.max_stamp_diff = declare_parameter<double>("max_stamp_diff", cfg.max_stamp_diff);
+  cfg.max_person_width = declare_parameter<double>("max_person_width", cfg.max_person_width);
+  initProjector(this, cfg);
 
-  auto sensor_qos = rclcpp::SensorDataQoS(); // best effort, small queue
-  info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      info_topic_, sensor_qos, std::bind(&PersonTracker::cameraInfoCallback, this, _1));
-  depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      depth_topic_, sensor_qos, std::bind(&PersonTracker::depthCallback, this, _1));
   det_sub_ = create_subscription<vision_msgs::msg::Detection2DArray>(
       detections_topic_, 10, std::bind(&PersonTracker::detectionsCallback, this, _1));
 
   marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("people_markers", 10);
   marker_timer_ = create_wall_timer(std::chrono::milliseconds(500),
                                     std::bind(&PersonTracker::publishMarkers, this));
+  pending_timer_ = create_wall_timer(std::chrono::milliseconds(50),
+                                     std::bind(&PersonTracker::processPending, this));
 
   RCLCPP_INFO(get_logger(), "PersonTracker ready: detections=%s depth=%s info=%s, M=%.2f, min_det=%d",
-              detections_topic_.c_str(), depth_topic_.c_str(), info_topic_.c_str(),
+              detections_topic_.c_str(), cfg.depth_topic.c_str(), cfg.info_topic.c_str(),
               merge_dist_, min_detections_);
 }
 
-void PersonTracker::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg)
+PersonTracker::~PersonTracker()
 {
-  if (msg->k[0] <= 0.0 || msg->k[4] <= 0.0)
-    return;
-  bool first = !have_info_;
-  fx_ = msg->k[0];
-  fy_ = msg->k[4];
-  cx_ = msg->k[2];
-  cy_ = msg->k[5];
-  info_width_ = msg->width;
-  info_height_ = msg->height;
-  have_info_ = true;
-  if (first)
-  {
-    RCLCPP_INFO(get_logger(), "camera_info: %dx%d fx=%.2f fy=%.2f cx=%.2f cy=%.2f frame=%s",
-                info_width_, info_height_, fx_, fy_, cx_, cy_, msg->header.frame_id.c_str());
-  }
-}
-
-void PersonTracker::depthCallback(const sensor_msgs::msg::Image::SharedPtr msg)
-{
-  depth_buffer_.push_back(msg);
-  while (depth_buffer_.size() > 40)
-    depth_buffer_.pop_front(); // ~4 s at 10 Hz
-}
-
-sensor_msgs::msg::Image::SharedPtr PersonTracker::findDepthImage(const rclcpp::Time &stamp)
-{
-  sensor_msgs::msg::Image::SharedPtr best;
-  double best_dt = std::numeric_limits<double>::max();
-  for (const auto &img : depth_buffer_)
-  {
-    double dt = std::fabs((rclcpp::Time(img->header.stamp) - stamp).seconds());
-    if (dt < best_dt)
-    {
-      best_dt = dt;
-      best = img;
-    }
-  }
-  if (!best || best_dt > max_stamp_diff_)
-    return nullptr;
-  return best;
-}
-
-bool PersonTracker::robustDepth(const sensor_msgs::msg::Image &depth,
-                                double cx_box, double cy_box, double w_box, double h_box,
-                                double &depth_out, int &n_valid)
-{
-  // bbox is in color-image pixels; rescale if the depth image has another resolution
-  double sx = (info_width_ > 0) ? double(depth.width) / info_width_ : 1.0;
-  double sy = (info_height_ > 0) ? double(depth.height) / info_height_ : 1.0;
-
-  int u0 = int(std::floor((cx_box - 0.5 * box_fraction_ * w_box) * sx));
-  int u1 = int(std::ceil((cx_box + 0.5 * box_fraction_ * w_box) * sx));
-  int v0 = int(std::floor((cy_box - 0.5 * box_fraction_ * h_box) * sy));
-  int v1 = int(std::ceil((cy_box + 0.5 * box_fraction_ * h_box) * sy));
-  u0 = std::clamp(u0, 0, int(depth.width) - 1);
-  u1 = std::clamp(u1, 0, int(depth.width) - 1);
-  v0 = std::clamp(v0, 0, int(depth.height) - 1);
-  v1 = std::clamp(v1, 0, int(depth.height) - 1);
-
-  bool is_float = (depth.encoding == "32FC1");
-  bool is_u16 = (depth.encoding == "16UC1" || depth.encoding == "mono16");
-  if (!is_float && !is_u16)
-  {
-    RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000,
-                          "Unsupported depth encoding %s", depth.encoding.c_str());
-    return false;
-  }
-
-  std::vector<float> vals;
-  vals.reserve((u1 - u0 + 1) * (v1 - v0 + 1));
-  for (int v = v0; v <= v1; ++v)
-  {
-    const uint8_t *row = &depth.data[v * depth.step];
-    for (int u = u0; u <= u1; ++u)
-    {
-      float d;
-      if (is_float)
-      {
-        std::memcpy(&d, row + 4 * u, sizeof(float));
-      }
-      else
-      {
-        uint16_t mm;
-        std::memcpy(&mm, row + 2 * u, sizeof(uint16_t));
-        d = (mm == 0) ? std::numeric_limits<float>::quiet_NaN() : mm * 0.001f;
-      }
-      if (std::isfinite(d) && d >= min_range_ && d <= max_range_)
-        vals.push_back(d);
-    }
-  }
-  n_valid = int(vals.size());
-  int n_total = (u1 - u0 + 1) * (v1 - v0 + 1);
-  // need some minimum support, otherwise the "median" is meaningless
-  if (n_valid < 5 || n_valid < 0.2 * n_total)
-    return false;
-
-  auto mid = vals.begin() + vals.size() / 2;
-  std::nth_element(vals.begin(), mid, vals.end());
-  depth_out = *mid;
-  return true;
+  shutdownProjector();
 }
 
 void PersonTracker::detectionsCallback(const vision_msgs::msg::Detection2DArray::SharedPtr msg)
 {
   if (msg->detections.empty())
     return;
-  if (!have_info_)
-  {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "No camera_info yet, skipping detections");
-    return;
-  }
+  // The depth image taken with this color image usually arrives later (~0.6 s in
+  // the sim), so park the detections until it does.
+  pending_.emplace_back(msg, rclcpp::Clock(RCL_STEADY_TIME).now());
+  processPending();
+}
 
-  rclcpp::Time stamp(msg->header.stamp);
-  auto depth = findDepthImage(stamp);
-  if (!depth)
+void PersonTracker::processPending()
+{
+  const auto now = rclcpp::Clock(RCL_STEADY_TIME).now();
+  while (!pending_.empty())
   {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                         "No depth image within %.2f s of detection stamp %.3f (buffer %zu)",
-                         max_stamp_diff_, stamp.seconds(), depth_buffer_.size());
-    return;
+    auto [msg, received] = pending_.front();
+    rclcpp::Time stamp(msg->header.stamp);
+    DepthMatch status = depthStatus(stamp);
+    if (status == DepthMatch::WAIT && (now - received).seconds() < 2.0)
+      break; // depth images arrive in stamp order: later detections must wait too
+    pending_.pop_front();
+    if (status == DepthMatch::READY)
+      handleDetections(*msg);
+    else
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "no depth image for detections at %.3f, skipped", stamp.seconds());
   }
+}
 
-  std::string cam_frame = camera_frame_override_.empty() ? msg->header.frame_id
-                                                         : camera_frame_override_;
+void PersonTracker::handleDetections(const vision_msgs::msg::Detection2DArray &msg)
+{
+  // the header is the color image header, copied unchanged by the detector:
+  // its stamp is when the image was taken, which toMap uses for depth and TF
+  rclcpp::Time stamp(msg.header.stamp);
 
-  // Transform camera optical frame -> map AT THE IMAGE TIMESTAMP.
-  // The robot may be spinning: using "latest" would rotate the point by however
-  // much the robot turned during the detector's processing delay.
-  geometry_msgs::msg::TransformStamped T_map_cam;
-  try
-  {
-    T_map_cam = tf_buffer_->lookupTransform(map_frame_, cam_frame,
-                                            tf2_ros::fromMsg(msg->header.stamp),
-                                            tf2::durationFromSec(0.3));
-  }
-  catch (const tf2::TransformException &ex)
-  {
-    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                         "TF %s -> %s failed: %s", cam_frame.c_str(), map_frame_.c_str(), ex.what());
-    return;
-  }
-
-  for (const auto &det : msg->detections)
+  for (const auto &det : msg.detections)
   {
     // defensive: keep only "person" hypotheses above min_score
     bool is_person = det.results.empty(); // if detector sends no hypothesis, trust it
@@ -216,43 +107,23 @@ void PersonTracker::detectionsCallback(const vision_msgs::msg::Detection2DArray:
     if (!is_person)
       continue;
 
-    const double u = det.bbox.center.position.x;
-    const double v = det.bbox.center.position.y;
-    const double w = det.bbox.size_x;
-    const double h = det.bbox.size_y;
-
-    double d = 0.0;
-    int n_valid = 0;
-    if (!robustDepth(*depth, u, v, w, h, d, n_valid))
-    {
-      RCLCPP_DEBUG(get_logger(), "no reliable depth for box at (%.0f,%.0f)", u, v);
-      continue;
-    }
-
-    // Gazebo depth is the z coordinate (distance along the optical axis), not the ray length.
-    geometry_msgs::msg::PointStamped p_cam, p_map;
-    p_cam.header = msg->header;
-    p_cam.header.frame_id = cam_frame;
-    const double z = d + body_offset_; // depth measures the front surface of the body
-    p_cam.point.x = (u - cx_) * z / fx_;
-    p_cam.point.y = (v - cy_) * z / fy_;
-    p_cam.point.z = z;
-
-    tf2::doTransform(p_cam, p_map, T_map_cam);
+    // Person 2's geometry: box -> median depth -> optical frame -> map
+    auto p = toMap(det, stamp);
+    if (!p)
+      continue; // toMap logs why (throttled)
 
     // sanity check: the point should be at a plausible height for a person
-    if (p_map.point.z < min_height_ || p_map.point.z > max_height_)
+    if (p->z < min_height_ || p->z > max_height_)
     {
-      RCLCPP_DEBUG(get_logger(), "rejecting point at height %.2f", p_map.point.z);
+      RCLCPP_DEBUG(get_logger(), "rejecting point at height %.2f", p->z);
       continue;
     }
 
-    RCLCPP_INFO(get_logger(),
-                "person: px=(%.0f,%.0f) d=%.2fm (%d px) cam=(%.2f,%.2f,%.2f) -> map=(%.2f,%.2f)",
-                u, v, d, n_valid, p_cam.point.x, p_cam.point.y, p_cam.point.z,
-                p_map.point.x, p_map.point.y);
+    RCLCPP_INFO(get_logger(), "person: px=(%.0f,%.0f) %.0fx%.0f -> map=(%.2f,%.2f)",
+                det.bbox.center.position.x, det.bbox.center.position.y,
+                det.bbox.size_x, det.bbox.size_y, p->x, p->y);
 
-    addObservation(p_map.point.x, p_map.point.y, p_map.point.z);
+    addObservation(p->x, p->y, p->z);
   }
 }
 
@@ -297,7 +168,7 @@ void PersonTracker::addObservation(double x, double y, double z)
   mergeCloseTracks();
 }
 
-// Two tracks can drift to within M of each other (e.g. the first detection of a
+// Two tracks can drift to within track_merge_distance of each other (e.g. the first detection of a
 // person was noisy and started a second track). Merge them, weighting by count.
 // Called with mutex_ held.
 void PersonTracker::mergeCloseTracks()
@@ -312,7 +183,7 @@ void PersonTracker::mergeCloseTracks()
       {
         Person &a = people_[i];
         Person &b = people_[j];
-        if (std::hypot(a.x - b.x, a.y - b.y) < merge_dist_)
+        if (std::hypot(a.x - b.x, a.y - b.y) < track_merge_dist_)
         {
           int n = a.count + b.count;
           a.x = (a.x * a.count + b.x * b.count) / n;

@@ -6,6 +6,22 @@
 
 namespace search {
 
+// Nav2 rejects every goal while its lifecycle manager restarts it (e.g. after a
+// missed heartbeat on an overloaded laptop, ~15 s). Retry instead of skipping.
+static const int REJECT_RETRIES = 15;
+static const double REJECT_RETRY_WAIT = 2.0;  // s between retries
+
+// Waits for the current Nav2 task while running node's callbacks.
+// The short sleep keeps this loop from using a whole CPU core.
+static void waitForTask(Navigator & navigator, const rclcpp::Node::SharedPtr & node) {
+  while (rclcpp::ok() && !navigator.IsTaskComplete()) {
+    if (node) {
+      rclcpp::spin_some(node);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
 geometry_msgs::msg::Pose makePose2D(double x, double y, double yaw) {
   geometry_msgs::msg::Pose pose;
   pose.position.x = x;
@@ -34,11 +50,11 @@ std::vector<Waypoint> defaultWarehouseWaypoints() {
     {"WP8_EastMid",          11.0,   -1.0,  1.57, true},
     {"WP9_CenterWest",       -5.5,   -2.0,  1.57, true},
     {"WP10_WestEntrance",   -12.5,    1.5,  1.57, true},
-    {"WP11_MidWestCorridor", -6.0,    9.0,  1.57, true},
+    {"WP11_MidWestCorridor", -6.4,    9.0,  1.57, true},  // was (-6.0, 9.0): 0.48 m from obstacles
     {"WP12_WestBarriers",   -12.5,   11.5,  1.57, true},
     {"WP13_NorthWestCorner",-11.0,   18.0,  0.00, true},
-    {"WP14_NorthWestShelves",-6.5,   18.0,  0.00, true},
-    {"WP15_EastMidNorth",     8.5,   10.0,  1.57, true},
+    {"WP14_NorthWestShelves",-6.2,   16.0,  1.57, true},  // was (-6.5, 18.0): unmapped, Nav2 always aborted
+    {"WP15_EastMidNorth",     8.5,   11.1,  1.57, true},  // was (8.5, 10.0): inside an obstacle, spins aborted
     {"WP16_NorthEastBay",     9.5,   19.0,  3.14, true},
     {"WP17_NorthCenter",      3.0,   21.0,  3.14, true},
   };
@@ -70,17 +86,20 @@ bool navigateToWaypoint(
     "Navigating to '%s' (x=%.2f, y=%.2f, yaw=%.2f)...",
     wp.name.c_str(), wp.x, wp.y, wp.yaw);
 
-  if (!navigator.GoToPose(goal)) {
+  int attempt = 0;
+  while (!navigator.GoToPose(goal)) {
+    if (++attempt > REJECT_RETRIES || !rclcpp::ok()) {
+      RCLCPP_WARN(navigator.get_logger(),
+        "GoToPose rejected for '%s'. Skipping.", wp.name.c_str());
+      return false;
+    }
     RCLCPP_WARN(navigator.get_logger(),
-      "GoToPose rejected for '%s'. Skipping.", wp.name.c_str());
-    return false;
+      "GoToPose rejected for '%s' (Nav2 restarting?), retry %d/%d in %.0f s",
+      wp.name.c_str(), attempt, REJECT_RETRIES, REJECT_RETRY_WAIT);
+    spinWait(node, REJECT_RETRY_WAIT);
   }
 
-  while (rclcpp::ok() && !navigator.IsTaskComplete()) {
-    if (node) {
-      rclcpp::spin_some(node);
-    }
-  }
+  waitForTask(navigator, node);
 
   if (navigator.GetResult() != rclcpp_action::ResultCode::SUCCEEDED) {
     RCLCPP_WARN(navigator.get_logger(),
@@ -111,16 +130,23 @@ void perform360Scan(
     }
     spinWait(node, spin_pause_sec);
 
-    if (!navigator.Spin(step_angle)) {
+    int attempt = 0;
+    bool accepted = true;
+    while (!navigator.Spin(step_angle)) {
+      if (++attempt > REJECT_RETRIES || !rclcpp::ok()) {
+        accepted = false;
+        break;
+      }
+      RCLCPP_WARN(navigator.get_logger(),
+        "Spin step %d rejected at waypoint %zu, retry %d/%d", step, wp_idx, attempt, REJECT_RETRIES);
+      spinWait(node, REJECT_RETRY_WAIT);
+    }
+    if (!accepted) {
       RCLCPP_WARN(navigator.get_logger(),
         "Spin step %d rejected at waypoint %zu.", step, wp_idx);
       break;
     }
-    while (rclcpp::ok() && !navigator.IsTaskComplete()) {
-      if (node) {
-        rclcpp::spin_some(node);
-      }
-    }
+    waitForTask(navigator, node);
   }
   spinWait(node, spin_pause_sec);
 }
@@ -140,6 +166,25 @@ void runCoverageTour(
   RCLCPP_INFO(navigator.get_logger(),
     "Setting initial pose (x=%.2f, y=%.2f, yaw=%.2f) and waiting for Nav2...",
     start_pose.x, start_pose.y, start_pose.yaw);
+
+  // The MRTP Navigator publishes /initialpose once and then waits forever for AMCL's
+  // reply on /amcl_pose. If the connection to AMCL is not discovered yet (slow on some
+  // laptops), the message is lost and the robot never starts. So first wait until AMCL
+  // is connected both ways. Spinning the navigator node also gets the sim clock, so the
+  // initial pose carries a valid timestamp.
+  auto nav_base = navigator.get_node_base_interface();
+  int waited = 0;
+  while (rclcpp::ok() &&
+         (navigator.count_subscribers("initialpose") == 0 ||
+          navigator.count_publishers("amcl_pose") == 0 ||
+          navigator.now().nanoseconds() == 0)) {
+    rclcpp::spin_some(nav_base);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (++waited % 50 == 0) {
+      RCLCPP_INFO(navigator.get_logger(), "Waiting for AMCL to connect (%d s)...", waited / 10);
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));  // let the match settle
 
   navigator.SetInitialPose(init_pose);
   navigator.WaitUntilNav2Active();
