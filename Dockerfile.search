@@ -1,0 +1,8 @@
+FROM ghcr.io/ucmercedrobotics/mrtp:base
+RUN apt-get update && apt-get install -y ros-jazzy-vision-msgs ros-jazzy-teleop-twist-keyboard \
+    && rm -rf /var/lib/apt/lists/*
+RUN . /.venv/bin/activate \
+    && pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir ultralytics "numpy<2"
+RUN echo /usr/lib/python3/dist-packages > /.venv/lib/python3.12/site-packages/zz_system_dist.pth \
+    && sed -i '/dist-packages/d' /root/.bashrc
