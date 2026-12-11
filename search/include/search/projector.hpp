@@ -26,6 +26,8 @@ struct ProjectorConfig
     double body_offset = 0.15;        // camera sees the front of the body, push to its center [m]
     double tf_timeout = 0.1;          // wait this long for the transform [s]
     double max_person_width = 0.8;    // reject boxes wider than this at the measured depth [m]
+    double min_person_height = 0.8;   // reject boxes shorter than this at the measured depth [m]
+    double min_aspect = 1.8;          // reject boxes with height/width below this (chairs)
 };
 
 // Creates the depth and camera_info subscriptions and the TF listener on node.

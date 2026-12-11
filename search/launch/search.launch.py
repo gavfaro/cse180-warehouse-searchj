@@ -53,7 +53,7 @@ def generate_launch_description():
                 'depth_topic': '/rgbd_camera/depth_image',
                 'camera_info_topic': '/rgbd_camera/camera_info',
                 'merge_distance': 0.6,
-                'track_merge_distance': 1.0,
+                'track_merge_distance': 1.5,
                 'max_range': ParameterValue(max_range, value_type=float),
                 'min_detections': ParameterValue(min_det, value_type=int),
             }],

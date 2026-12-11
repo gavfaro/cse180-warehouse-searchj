@@ -4,6 +4,8 @@
 #include <cmath>
 #include <thread>
 
+#include <lifecycle_msgs/srv/get_state.hpp>
+
 namespace search {
 
 // Nav2 rejects every goal while its lifecycle manager restarts it (e.g. after a
@@ -151,6 +153,34 @@ void perform360Scan(
   spinWait(node, spin_pause_sec);
 }
 
+// MRTP's WaitUntilNav2Active asks each Nav2 node for its lifecycle state and waits for
+// the reply with no timeout. If the reply is lost (seen at start-up on a loaded laptop:
+// "failed to send response to /bt_navigator/get_state"), it hangs forever. So we first
+// poll the same services ourselves, with a timeout and retries, until they are active.
+// By then the system is idle and MRTP's own check returns at once.
+static void waitForNodeActive(Navigator & navigator, const std::string & node_name)
+{
+  using namespace std::chrono_literals;
+  auto client = navigator.create_client<lifecycle_msgs::srv::GetState>("/" + node_name + "/get_state");
+  auto nav_base = navigator.get_node_base_interface();
+  int tries = 0;
+  while (rclcpp::ok()) {
+    if (client->wait_for_service(1s)) {
+      auto future = client->async_send_request(
+        std::make_shared<lifecycle_msgs::srv::GetState::Request>());
+      if (rclcpp::spin_until_future_complete(nav_base, future, 2s) ==
+          rclcpp::FutureReturnCode::SUCCESS) {
+        if (future.get()->current_state.label == "active") return;
+      } else {
+        client->remove_pending_request(future);
+      }
+    }
+    if (++tries % 5 == 0)
+      RCLCPP_INFO(navigator.get_logger(), "Waiting for %s to be active...", node_name.c_str());
+    std::this_thread::sleep_for(500ms);
+  }
+}
+
 void runCoverageTour(
     Navigator & navigator,
     const rclcpp::Node::SharedPtr & node,
@@ -185,6 +215,10 @@ void runCoverageTour(
     }
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(500));  // let the match settle
+
+  waitForNodeActive(navigator, "amcl");
+  waitForNodeActive(navigator, "bt_navigator");
+  std::this_thread::sleep_for(std::chrono::seconds(1));
 
   navigator.SetInitialPose(init_pose);
   navigator.WaitUntilNav2Active();

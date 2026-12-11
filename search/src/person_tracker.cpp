@@ -17,9 +17,10 @@ PersonTracker::PersonTracker(const rclcpp::NodeOptions &options)
   map_frame_ = declare_parameter<std::string>("map_frame", "map");
 
   merge_dist_ = declare_parameter<double>("merge_distance", 0.6); // M in the assignment
-  // Two finished tracks closer than this are the same person (one person seen from two
-  // sides can give two tracks ~0.6 m apart). People in the warehouse are metres apart.
-  track_merge_dist_ = declare_parameter<double>("track_merge_distance", 1.0);
+  // Two tracks closer than this are the same person, unless both were seen in the same
+  // image (then they are two people standing close). One person seen from two places
+  // gave tracks 0.6-1.0 m apart.
+  track_merge_dist_ = declare_parameter<double>("track_merge_distance", 1.5);
   min_detections_ = declare_parameter<int>("min_detections", 5);  // >=2 required by spec; 3 let a chair through
   min_height_ = declare_parameter<double>("min_height", 0.1);     // sanity check on z in map
   max_height_ = declare_parameter<double>("max_height", 2.2);
@@ -36,6 +37,8 @@ PersonTracker::PersonTracker(const rclcpp::NodeOptions &options)
   cfg.body_offset = declare_parameter<double>("body_offset", cfg.body_offset);
   cfg.max_stamp_diff = declare_parameter<double>("max_stamp_diff", cfg.max_stamp_diff);
   cfg.max_person_width = declare_parameter<double>("max_person_width", cfg.max_person_width);
+  cfg.min_person_height = declare_parameter<double>("min_person_height", cfg.min_person_height);
+  cfg.min_aspect = declare_parameter<double>("min_aspect", cfg.min_aspect);
   initProjector(this, cfg);
 
   det_sub_ = create_subscription<vision_msgs::msg::Detection2DArray>(
@@ -123,11 +126,11 @@ void PersonTracker::handleDetections(const vision_msgs::msg::Detection2DArray &m
                 det.bbox.center.position.x, det.bbox.center.position.y,
                 det.bbox.size_x, det.bbox.size_y, p->x, p->y);
 
-    addObservation(p->x, p->y, p->z);
+    addObservation(p->x, p->y, p->z, stamp.nanoseconds());
   }
 }
 
-void PersonTracker::addObservation(double x, double y, double z)
+void PersonTracker::addObservation(double x, double y, double z, int64_t frame)
 {
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -154,6 +157,7 @@ void PersonTracker::addObservation(double x, double y, double z)
     p.x += (x - p.x) / p.count; // running (incremental) mean
     p.y += (y - p.y) / p.count;
     p.z += (z - p.z) / p.count;
+    p.frames.insert(frame);
     if (p.count == min_detections_)
     {
       RCLCPP_INFO(get_logger(), "*** Confirmed person %d at (%.2f, %.2f)", p.id, p.x, p.y);
@@ -161,42 +165,51 @@ void PersonTracker::addObservation(double x, double y, double z)
   }
   else
   {
-    people_.push_back(Person{next_id_++, x, y, z, 1});
+    people_.push_back(Person{next_id_++, x, y, z, 1, {frame}});
     RCLCPP_INFO(get_logger(), "new candidate %d at (%.2f, %.2f)", people_.back().id, x, y);
   }
-
-  mergeCloseTracks();
 }
 
-// Two tracks can drift to within track_merge_distance of each other (e.g. the first detection of a
-// person was noisy and started a second track). Merge them, weighting by count.
+// One person seen from two places (e.g. while driving past, then from a waypoint) can
+// give two tracks up to ~1 m apart. Merge tracks closer than track_merge_distance,
+// weighting by count, but never two tracks seen in the same image: those are two people.
 // Called with mutex_ held.
-void PersonTracker::mergeCloseTracks()
+// Called with mutex_ held. Works on a copy, so tracks stay apart while the search runs
+// and are only combined when we show or report them (by then we know every image each
+// track was seen in).
+std::vector<Person> PersonTracker::mergedPeople(bool log)
 {
+  std::vector<Person> out = people_;
   bool merged = true;
   while (merged)
   {
     merged = false;
-    for (size_t i = 0; i < people_.size() && !merged; ++i)
+    for (size_t i = 0; i < out.size() && !merged; ++i)
     {
-      for (size_t j = i + 1; j < people_.size() && !merged; ++j)
+      for (size_t j = i + 1; j < out.size() && !merged; ++j)
       {
-        Person &a = people_[i];
-        Person &b = people_[j];
-        if (std::hypot(a.x - b.x, a.y - b.y) < track_merge_dist_)
+        Person &a = out[i];
+        Person &b = out[j];
+        bool seen_together = false;
+        for (int64_t f : b.frames)
+          if (a.frames.count(f)) { seen_together = true; break; }
+        if (!seen_together && std::hypot(a.x - b.x, a.y - b.y) < track_merge_dist_)
         {
           int n = a.count + b.count;
           a.x = (a.x * a.count + b.x * b.count) / n;
           a.y = (a.y * a.count + b.y * b.count) / n;
           a.z = (a.z * a.count + b.z * b.count) / n;
           a.count = n;
-          RCLCPP_INFO(get_logger(), "merged track %d into %d", b.id, a.id);
-          people_.erase(people_.begin() + j);
+          a.frames.insert(b.frames.begin(), b.frames.end());
+          if (log)
+            RCLCPP_INFO(get_logger(), "merged track %d into %d", b.id, a.id);
+          out.erase(out.begin() + j);
           merged = true;
         }
       }
     }
   }
+  return out;
 }
 
 void PersonTracker::publishMarkers()
@@ -211,7 +224,7 @@ void PersonTracker::publishMarkers()
   arr.markers.push_back(clear);
 
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto &p : people_)
+  for (const auto &p : mergedPeople(false))
   {
     bool confirmed = p.count >= min_detections_;
 
@@ -299,7 +312,7 @@ std::vector<Person> PersonTracker::GetPeople(bool confirmed_only)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Person> out;
-  for (const auto &p : people_)
+  for (const auto &p : mergedPeople(false))
   {
     if (!confirmed_only || p.count >= min_detections_)
       out.push_back(p);
@@ -309,7 +322,11 @@ std::vector<Person> PersonTracker::GetPeople(bool confirmed_only)
 
 void PersonTracker::PrintFinalReport()
 {
-  std::vector<Person> all = GetPeople(false);
+  std::vector<Person> all;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    all = mergedPeople(true);
+  }
   int rejected = 0;
   std::printf("\n================ PEOPLE FOUND ================\n");
   std::printf("  %-4s %10s %10s %12s\n", "id", "x [m]", "y [m]", "detections");
