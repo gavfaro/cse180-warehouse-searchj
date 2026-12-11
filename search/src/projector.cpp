@@ -1,4 +1,5 @@
 // Person 2: geometry. See projector.hpp for how to use it.
+#include <algorithm>
 #include "search/projector.hpp"
 #include "search/projector_math.hpp"
 
@@ -141,6 +142,31 @@ std::optional<geometry_msgs::msg::Point> toMap(const vision_msgs::msg::Detection
     {
         RCLCPP_DEBUG(log, "toMap: box %.0fx%.0f at d=%.2f is %.2f m wide, rejected",
                      det.bbox.size_x, det.bbox.size_y, *d, width);
+        return std::nullopt;
+    }
+
+    // sanity check: a standing person is ~1.7 m tall. A box much shorter than that at
+    // this depth is not a whole person (seen in the demo world: a chair detected as a
+    // 21x24 px box about 5 m away, i.e. ~0.55 m tall). Skip the check when the box is
+    // cut off by the top or bottom of the image (person very close).
+    double top = v - det.bbox.size_y / 2.0, bottom = v + det.bbox.size_y / 2.0;
+    bool clipped = top <= 2.0 || bottom >= double(depth->height) - 2.0;
+    double height = metricWidth(det.bbox.size_y, *d, k.fy);  // same formula, vertical
+    if (!clipped && height < cfg.min_person_height)
+    {
+        RCLCPP_INFO(log, "box %.0fx%.0f at d=%.2f is only %.2f m tall, not a person: rejected",
+                    det.bbox.size_x, det.bbox.size_y, *d, height);
+        return std::nullopt;
+    }
+
+    // shape check: a standing person's box is tall and thin. In all our runs, people's
+    // boxes had height/width >= 2.0, chairs <= 1.52. A box cut off by the image edge
+    // (person close) can be squarer, so it is not checked.
+    double aspect = det.bbox.size_y / std::max(det.bbox.size_x, 1.0);
+    if (!clipped && aspect < cfg.min_aspect)
+    {
+        RCLCPP_INFO(log, "box %.0fx%.0f has height/width %.2f, too square for a standing person: rejected",
+                    det.bbox.size_x, det.bbox.size_y, aspect);
         return std::nullopt;
     }
 

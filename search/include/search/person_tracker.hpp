@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <set>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -18,6 +19,7 @@ struct Person
   double x, y; // running-average position in map
   double z;    // running-average height of the measured point (debug only)
   int count;   // number of detections merged into this person
+  std::set<int64_t> frames; // image stamps (ns) this person was seen in
 };
 
 class PersonTracker : public rclcpp::Node
@@ -38,8 +40,8 @@ private:
   void publishMarkers();
 
   // helpers (the depth/projection/TF part lives in projector.cpp, Person 2)
-  void addObservation(double x, double y, double z);
-  void mergeCloseTracks();
+  void addObservation(double x, double y, double z, int64_t frame);
+  std::vector<Person> mergedPeople(bool log);
 
   // parameters
   std::string detections_topic_, map_frame_;
